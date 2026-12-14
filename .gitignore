@@ -1,0 +1,7 @@
+data/
+sec/
+fund/
+__pycache__/
+*.pyc
+.DS_Store
+out/
