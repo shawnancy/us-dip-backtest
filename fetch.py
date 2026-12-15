@@ -13,7 +13,7 @@ from pool import STOCKS, RENAME
 OUT = "data"
 os.makedirs(OUT, exist_ok=True)
 
-BENCH = ["QQQ", "SPY", "^VIX"]
+BENCH = ["QQQ", "SPY", "DIA", "IWM", "RSP", "XLK", "SMH", "SOXX", "^VIX"]
 ALL = STOCKS + BENCH
 
 

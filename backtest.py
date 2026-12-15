@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""五步抄底策略的事件回测。
+"""美股恐慌抄底(三个条件)的事件回测。
 
 规则: 信号在当天收盘后判定，第二天开盘买入，看之后 20/60/250 个交易日的收益。
 同一只票 20 个交易日内只算一次(防止连续几天的同一波信号被重复计数)。
 
-五步:
-  1 平时不动，等 VIX>25
-  2 池子里的票都可以买(不挑跌得深的)
-  3 近 3 天平均成交量 < 50 日均量的一半
-  4 「深跌但价格还比 200 周线高 10% 以上」的不买
-  5 基本面排雷过关(需要先跑 sec_fetch.py 和 fund.py; 没跑就跳过这一步)
+三个条件(叠加):
+  1 VIX>25
+  2 近 3 天平均成交量 < 50 日均量的一半
+  3 收盘价还在 200 日线上面
+
+另外测了两条原帖的条件, 结果放在后面对照(都没加分):
+  - 「深跌但价格还比 200 周线高 10% 以上」的不买
+  - 基本面排雷(需要先跑 sec_fetch.py 和 fund.py; 没跑就跳过)
 """
 import os
 import numpy as np
@@ -66,6 +68,7 @@ def features(sym, grp, vix):
     f['valid'] = ma200.notna() & drawdown.notna()
     f['panic'] = vix.reindex(df.index, method='ffill') > 25
     f['dry'] = (v.rolling(3).mean() < 0.5 * vol50) & ~holiday(df.index)
+    f['up200'] = c > ma200
     f['ban'] = (drawdown <= -DEEP[grp]) & (c / ma200w - 1 > 0.10)
     f['has_fund'] = False
     f['fund_ok'] = False
@@ -100,16 +103,35 @@ def line(name, E):
           f' | 20天{x.f20.mean()*100:+5.1f}% | 1年中位{y.median()*100:+6.1f}% | 最深浮亏中位{x.mae60.median()*100:+6.1f}%')
 
 
+ETFS = ['QQQ', 'SPY', 'DIA', 'IWM', 'RSP', 'XLK', 'SMH', 'SOXX']
+
+
+def etf_line(sym, vix):
+    df = load(sym)
+    if df is None:
+        print(f'{sym:<5} 没数据'); return
+    df = df[df.index >= START]
+    ent = df.Open.shift(-1)
+    a = pd.DataFrame({'Date': df.index, 'sym': sym, 'valid': True,
+                      'f60': (df.Close.shift(-60) / ent - 1).values})
+    out = []
+    for name, m in (('随便哪天', np.ones(len(a), bool)), ('VIX>25', (vix.reindex(df.index, method='ffill') > 25).values)):
+        r = episodes(a, pd.Series(m, index=a.index)).f60.dropna()
+        out.append(f'{name} {len(r):>3} 次 {r.mean()*100:+5.1f}% 胜率{(r > 0).mean()*100:3.0f}%')
+    print(f'{sym:<5} 起 {df.index[0].date()} | ' + ' | '.join(out))
+
+
 def main():
-    vix, qqq = load('VIX'), load('QQQ')
-    assert vix is not None and qqq is not None, '先跑 python fetch.py'
+    vix = load('VIX')
+    assert vix is not None, '先跑 python fetch.py'
     parts = [features(s, g, vix.Close) for g, syms in G.items() for s in syms]
     A = pd.concat([p for p in parts if p is not None], ignore_index=True)
     print(f'票数 {A.sym.nunique()}，区间 {A.Date.min().date()} ~ {A.Date.max().date()}\n')
 
     every = pd.Series(True, index=A.index)
-    layers = {'随便哪天买': every, '1 VIX>25': A.panic, '1+3 再加缩量': A.panic & A.dry,
-              '1+3+4 再去掉禁买区': A.panic & A.dry & ~A.ban}
+    core = A.panic & A.dry & A.up200
+    layers = {'随便哪天买': every, '1 VIX>25': A.panic, '1+2 再加缩量': A.panic & A.dry,
+              '1+2+3 再要站上200日线': core}
     E = {k: episodes(A, m) for k, m in layers.items()}
     for title, pick in (('全部', None), ('原池', '原池'), ('对照', '对照')):
         print(f'== {title} ==')
@@ -117,34 +139,36 @@ def main():
             line(k, e if pick is None else e[e.pool == pick])
         print()
 
+    print('== 对照: 恐慌+缩量里跌破200日线的 ==')
+    line('1+2 但跌破200日线', episodes(A, A.panic & A.dry & ~A.up200))
+    print('\n== 第 3 步稳不稳 ==')
+    e3 = E['1+2+3 再要站上200日线']
+    line('2015 年以前', e3[e3.Date < '2015-01-01'])
+    line('2015 年以后', e3[e3.Date >= '2015-01-01'])
+    line('去掉 2020 年', e3[e3.Date.dt.year != 2020])
+
+    print('\n== 原帖其他条件叠上去 ==')
+    line('1+2+3 去掉禁买区', episodes(A, core & ~A.ban))
     if A.has_fund.any():
         H = A.has_fund & (A.Date >= '2010-01-01')
-        print('== 加第 5 步排雷 (2010 年起、有财报数据的日子) ==')
-        line('随便哪天买', episodes(A, H))
-        line('1+3+4', episodes(A, H & A.panic & A.dry & ~A.ban))
-        line('五步全满足', episodes(A, H & A.panic & A.dry & ~A.ban & A.fund_ok))
-        line('1+3+4 但排雷不过', episodes(A, H & A.panic & A.dry & ~A.ban & ~A.fund_ok))
-        print()
+        line('1+2+3 (2010起有财报)', episodes(A, H & core))
+        line('1+2+3 + 排雷过关', episodes(A, H & core & A.fund_ok))
+        line('1+2+3 但排雷不过', episodes(A, H & core & ~A.fund_ok))
     else:
-        print('没找到 fund/，跳过第 5 步(先跑 sec_fetch.py 和 fund.py)\n')
+        print('没找到 fund/，跳过排雷(先跑 sec_fetch.py 和 fund.py)')
 
-    x = E['1+3+4 再去掉禁买区'].dropna(subset=['f60'])
+    x = e3.dropna(subset=['f60'])
     y = x.groupby(x.Date.dt.year).f60.agg(次数='count', 平均='mean', 中位='median', 胜率=lambda s: (s > 0).mean())
     y[['平均', '中位', '胜率']] = (y[['平均', '中位', '胜率']] * 100).round(1)
-    print('== 1+3+4 按年 =='); print(y.to_string())
-    print('没有信号的年份:', [yr for yr in range(x.Date.dt.year.min(), x.Date.dt.year.max() + 1) if yr not in y.index])
-    line('\n被第 4 步踢掉的', episodes(A, A.panic & A.dry & A.ban))
+    print('\n== 1+2+3 按年 =='); print(y.to_string())
+    print('没有信号的年份:', [yr for yr in range(1999, x.Date.dt.year.max() + 1) if yr not in y.index])
 
-    q = qqq[qqq.index >= START]
-    f60 = q.Close.shift(-60) / q.Open.shift(-1) - 1
-    qa = pd.DataFrame({'Date': q.index, 'f60': f60.values, 'sym': 'QQQ', 'valid': True})
-    pq = (vix.Close.reindex(q.index, method='ffill') > 25).values
-    for name, m in (('QQQ 随便哪天买', np.ones(len(qa), bool)), ('QQQ VIX>25', pq)):
-        r = episodes(qa, pd.Series(m, index=qa.index)).f60.dropna()
-        print(f'{name:<16} {len(r):>5} 次 | 60天 平均{r.mean()*100:+.1f}% 中位{r.median()*100:+.1f}% 胜率{(r > 0).mean()*100:.0f}%')
+    print('\n== 懒人版: 恐慌时直接买指数 ETF (60 天, 同样 20 天去重) ==')
+    for s in ETFS:
+        etf_line(s, vix.Close)
 
     os.makedirs('out', exist_ok=True)
-    E['1+3+4 再去掉禁买区'][['sym', 'pool', 'Date', 'f20', 'f60', 'f250', 'mae60']].to_csv('out/episodes.csv', index=False)
+    e3[['sym', 'pool', 'Date', 'f20', 'f60', 'f250', 'mae60']].to_csv('out/episodes.csv', index=False)
     print('\n逐笔明细: out/episodes.csv')
 
 
